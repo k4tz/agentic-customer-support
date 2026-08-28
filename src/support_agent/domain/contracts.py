@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+from typing import Generic, Protocol, TypeVar
+
+from pydantic import BaseModel
+
+from support_agent.domain.models import (
+    ActionResult, AuditEvent, ClassificationExtraction, EvidenceItem, FinalResult,
+    InvestigationPlan, ProposedAction, ResolutionDraft, ReviewResult, TicketInput,
+)
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class ModelResult(Generic[T]):
+    def __init__(self, value: T, *, calls: int, output_tokens: int, cache_hit: bool, model: str):
+        self.value = value
+        self.calls = calls
+        self.output_tokens = output_tokens
+        self.cache_hit = cache_hit
+        self.model = model
+
+
+class ModelGateway(Protocol):
+    async def classify_extract(self, ticket: TicketInput) -> ModelResult[ClassificationExtraction]: ...
+    async def plan(self, ticket: TicketInput, analysis: ClassificationExtraction, evidence: list[EvidenceItem], review: ReviewResult | None, iteration: int) -> ModelResult[InvestigationPlan]: ...
+    async def draft(self, ticket: TicketInput, analysis: ClassificationExtraction, evidence: list[EvidenceItem]) -> ModelResult[ResolutionDraft]: ...
+    async def review(self, ticket: TicketInput, draft: ResolutionDraft, evidence: list[EvidenceItem]) -> ModelResult[ReviewResult]: ...
+
+
+class CustomerDataRepository(Protocol):
+    async def get_customer_evidence(self, customer_id: str) -> list[EvidenceItem]: ...
+    async def list_transaction_evidence(self, customer_id: str) -> list[EvidenceItem]: ...
+    async def list_refund_evidence(self, customer_id: str) -> list[EvidenceItem]: ...
+
+
+class KnowledgeRepository(Protocol):
+    async def search(self, query: str, limit: int = 5) -> list[EvidenceItem]: ...
+
+
+class ActionGateway(Protocol):
+    async def execute(self, run_id: str, action: ProposedAction, idempotency_key: str) -> ActionResult: ...
+
+
+class AuditRepository(Protocol):
+    async def create_run(self, run_id: str, ticket_id: str, budgets: dict[str, int]) -> None: ...
+    async def append_event(self, event: AuditEvent) -> None: ...
+    async def finish_run(self, result: FinalResult) -> None: ...
+    async def get_run(self, run_id: str) -> dict | None: ...
+    async def get_events(self, run_id: str) -> list[dict]: ...
+
+
+class CacheRepository(Protocol):
+    async def get(self, namespace: str, key: str) -> dict | None: ...
+    async def set(self, namespace: str, key: str, value: dict, ttl_seconds: int) -> None: ...
+    async def prune(self, max_entries: int) -> int: ...
