@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from support_agent.adapters.knowledge import LocalKnowledgeRepository
+from support_agent.adapters.knowledge import FaissKnowledgeRepository
 from support_agent.adapters.sqlite import SQLiteStore
 from support_agent.config import Settings
 from support_agent.domain.models import TicketInput
@@ -10,17 +10,27 @@ from support_agent.workflow.graph import SupportWorkflow
 from tests.fakes import ScriptedModel
 
 
-def workflow(path: Path, model=None) -> SupportWorkflow:
-    settings = Settings(customer_data_dsn=path, knowledge_path=Path("data/knowledge"))
+class LooseIdentifierModel(ScriptedModel):
+    async def draft(self, ticket, analysis, evidence):
+        result = await super().draft(ticket, analysis, evidence)
+        if result.value.proposed_action.type == "record_mock_refund":
+            result.value.proposed_action.parameters = {}
+            for claim in result.value.claims:
+                claim.evidence_ids = [evidence_id.replace("refund-policy", "refund_policy") for evidence_id in claim.evidence_ids]
+        return result
+
+
+def workflow(path: Path, knowledge_index: Path, model=None) -> SupportWorkflow:
+    settings = Settings(customer_data_dsn=path, knowledge_path=Path("data/knowledge"), knowledge_index_path=knowledge_index)
     store = SQLiteStore(path)
-    return SupportWorkflow(settings, store, LocalKnowledgeRepository(settings.knowledge_path), model or ScriptedModel(), store, store)
+    return SupportWorkflow(settings, store, FaissKnowledgeRepository(knowledge_index), model or ScriptedModel(), store, store)
 
 
 @pytest.mark.asyncio
-async def test_duplicate_charge_executes_idempotent_mock_refund(seeded_db):
+async def test_duplicate_charge_executes_idempotent_mock_refund(seeded_db, knowledge_index):
     ticket = TicketInput(ticket_id="ticket_dup_test", customer_id="cus_dup", subject="Duplicate charge", message="I was charged twice; refund the duplicate charge")
-    first = await workflow(seeded_db).run(ticket)
-    second = await workflow(seeded_db).run(ticket)
+    first = await workflow(seeded_db, knowledge_index).run(ticket)
+    second = await workflow(seeded_db, knowledge_index).run(ticket)
     assert first.status == "acted"
     assert first.action_result.action_type == "record_mock_refund"
     assert second.action_result.idempotent_replay is True
@@ -32,29 +42,58 @@ async def test_duplicate_charge_executes_idempotent_mock_refund(seeded_db):
 
 
 @pytest.mark.asyncio
-async def test_missing_identity_escalates_without_retrieval(seeded_db):
-    result = await workflow(seeded_db).run(TicketInput(subject="Duplicate charge", message="I was charged twice"))
-    assert result.status == "escalated"
-    assert result.budget.tool_calls == 0
-    assert "identity" in " ".join(result.risk.reasons).lower()
+async def test_authoritative_evidence_reconciles_safe_model_identifier_variants(seeded_db, knowledge_index):
+    result = await workflow(seeded_db, knowledge_index, LooseIdentifierModel()).run(
+        TicketInput(customer_id="cus_dup", subject="Duplicate charge", message="I was charged twice")
+    )
+    assert result.status == "acted"
+    assert result.action_result.action_type == "record_mock_refund"
 
 
 @pytest.mark.asyncio
-async def test_high_value_duplicate_escalates(seeded_db):
-    result = await workflow(seeded_db).run(TicketInput(customer_id="cus_high", subject="Double billed", message="I was charged twice"))
+async def test_missing_identity_asks_for_information_without_retrieval(seeded_db, knowledge_index):
+    result = await workflow(seeded_db, knowledge_index).run(TicketInput(subject="Duplicate charge", message="I was charged twice"))
+    assert result.status == "acted"
+    assert result.budget.tool_calls == 0
+    assert "customer id" in result.answer.lower()
+
+
+@pytest.mark.asyncio
+async def test_conversational_message_bypasses_retrieval(seeded_db, knowledge_index):
+    progress = []
+
+    async def capture(event):
+        progress.append(event["stage"])
+
+    result = await workflow(seeded_db, knowledge_index).run(
+        TicketInput(subject="Hello", message="Hi there, what can you do?"), progress=capture
+    )
+    assert result.status == "acted"
+    assert result.budget.tool_calls == 0
+    assert result.budget.model_calls == 1
+    assert result.evidence == []
+    assert "retrieving" not in progress
+    assert progress == ["accepted", "classifying", "responding", "assessing_risk", "finalizing", "completed"]
+
+
+@pytest.mark.asyncio
+async def test_high_value_duplicate_escalates(seeded_db, knowledge_index):
+    result = await workflow(seeded_db, knowledge_index).run(TicketInput(customer_id="cus_high", subject="Double billed", message="I was charged twice"))
     assert result.status == "escalated"
     assert "refund.high_value" in result.risk.policy_rule_ids
+    assert "email" in result.answer.lower()
+    assert "mock escalation" in result.answer.lower()
 
 
 @pytest.mark.asyncio
-async def test_existing_refund_escalates_instead_of_duplicate_action(seeded_db):
-    result = await workflow(seeded_db).run(TicketInput(customer_id="cus_refund", subject="Double billed", message="I was charged twice and want a refund"))
+async def test_existing_refund_escalates_instead_of_duplicate_action(seeded_db, knowledge_index):
+    result = await workflow(seeded_db, knowledge_index).run(TicketInput(customer_id="cus_refund", subject="Double billed", message="I was charged twice and want a refund"))
     assert result.status == "escalated"
 
 
 @pytest.mark.asyncio
-async def test_review_can_drive_one_targeted_reinvestigation(seeded_db):
-    result = await workflow(seeded_db, ScriptedModel(reviews=["investigate", "pass"])).run(
+async def test_review_can_drive_one_targeted_reinvestigation(seeded_db, knowledge_index):
+    result = await workflow(seeded_db, knowledge_index, ScriptedModel(reviews=["investigate", "pass"])).run(
         TicketInput(customer_id="cus_dup", subject="Double billed", message="I was charged twice")
     )
     assert result.status == "acted"
@@ -63,9 +102,9 @@ async def test_review_can_drive_one_targeted_reinvestigation(seeded_db):
 
 
 @pytest.mark.asyncio
-async def test_reinvestigation_without_new_evidence_escalates(seeded_db):
-    result = await workflow(seeded_db, ScriptedModel(reviews=["investigate", "investigate"])).run(
+async def test_reinvestigation_budget_exhaustion_escalates(seeded_db, knowledge_index):
+    result = await workflow(seeded_db, knowledge_index, ScriptedModel(reviews=["investigate", "investigate", "investigate"])).run(
         TicketInput(customer_id="cus_dup", subject="Double billed", message="I was charged twice")
     )
     assert result.status == "escalated"
-    assert "progress" in " ".join(result.review.issues).lower()
+    assert "budget" in " ".join(result.review.issues).lower()

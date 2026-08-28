@@ -18,10 +18,13 @@ class ScriptedModel:
 
     async def classify_extract(self, ticket):
         text = f"{ticket.subject} {ticket.message}".lower()
+        conversational = any(phrase in text for phrase in ("hello", "hi there", "thank you", "thanks", "goodbye", "what can you do")) and not any(word in text for word in ("charge", "refund", "login", "error", "cancel", "account"))
         technical = "login" in text or "error" in text
         return self._result(ClassificationExtraction(
+            route="conversational" if conversational else ("investigation_required" if ticket.customer_id else "missing_information"),
             classification=TicketClassification(category="technical" if technical else "billing", subcategory="login_issue" if technical else "duplicate_charge", confidence=0.95),
             extraction=TicketExtraction(intent="resolve_login" if technical else "request_duplicate_refund", keywords=["login"] if technical else ["duplicate", "charge", "refund"], required_missing_fields=[] if ticket.customer_id else ["customer_id"]),
+            direct_response="Hello! I can help investigate billing, subscription, account, and technical support questions." if conversational else ("Please provide your customer ID so I can investigate safely." if not ticket.customer_id else None),
         ))
 
     async def plan(self, ticket, analysis, evidence, review, iteration):

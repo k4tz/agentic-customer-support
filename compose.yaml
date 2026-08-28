@@ -3,9 +3,9 @@ services:
     build: .
     ports: ["8000:8000"]
     environment:
-      CUSTOMER_DATA_DSN: /app/data/support.db
+      CUSTOMER_DATA_DSN: /app/runtime/support.db
       KNOWLEDGE_PATH: /app/data/knowledge
-    volumes: ["support-data:/app/data"]
+      KNOWLEDGE_INDEX_PATH: /app/data/faiss_index
+    volumes: ["support-runtime:/app/runtime"]
 volumes:
-  support-data:
-
+  support-runtime:

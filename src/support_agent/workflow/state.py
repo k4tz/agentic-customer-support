@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from support_agent.domain.models import (
-    ActionResult, BudgetUsage, EvidenceItem, InvestigationPlan, ResolutionDraft,
+    ActionResult, BudgetUsage, ClassificationExtraction, EvidenceItem, InvestigationPlan, ResolutionDraft,
     ReviewResult, RiskDecision, TicketClassification, TicketExtraction, TicketInput,
 )
 
@@ -15,6 +15,7 @@ class WorkflowState(BaseModel):
     ticket: TicketInput
     classification: TicketClassification | None = None
     extraction: TicketExtraction | None = None
+    classification_result: ClassificationExtraction | None = None
     investigation_plan: InvestigationPlan | None = None
     evidence: list[EvidenceItem] = Field(default_factory=list)
     draft: ResolutionDraft | None = None

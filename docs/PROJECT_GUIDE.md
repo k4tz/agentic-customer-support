@@ -4,7 +4,7 @@
 
 This project is a contract-driven support-investigation workflow, not an unconstrained autonomous agent. LangGraph makes routing and state transitions explicit. Domain services enforce evidence, risk, action, and budget rules independently of infrastructure providers.
 
-SQLite, versioned Markdown, and mock action handlers form the checked-in **reference data/action stack**. They provide reproducible customer facts, business knowledge, and side-effect simulations; they do not prescribe the deployed database, vector store, search platform, cache, audit store, or action systems. Each application should select and configure those systems according to its business data model, retrieval quality, freshness, scale, tenancy, retention, latency, and operational requirements. Every selected implementation must satisfy the corresponding application contract, return the workflow’s typed domain and evidence models with intact provenance, honor the identity and scope supplied by the host, and contain provider-specific schemas, queries, scores, and SDK objects inside its adapter. Cognitive nodes use a real structured chat-model integration. Tests inject a scripted model double so the graph can be verified without a running provider; application execution uses either a local OpenAI-compatible endpoint or OpenAI.
+SQLite, a trusted local FAISS index seeded from versioned Markdown, and mock action handlers form the checked-in **reference data/action stack**. They provide reproducible customer facts, semantic knowledge retrieval, and side-effect simulations; they do not prescribe the deployed database, vector store, search platform, cache, audit store, or action systems. Each application should select and configure those systems according to its business data model, retrieval quality, freshness, scale, tenancy, retention, latency, and operational requirements. Every selected implementation must satisfy the corresponding application contract, return the workflow’s typed domain and evidence models with intact provenance, honor the identity and scope supplied by the host, and contain provider-specific schemas, queries, scores, and SDK objects inside its adapter. Cognitive nodes use a real structured chat-model integration. Tests inject a scripted model double so the graph can be verified without a running provider; application execution uses either a local OpenAI-compatible endpoint or OpenAI.
 
 The system answers two different questions through separate contracts:
 
@@ -18,20 +18,22 @@ Both adapters return `EvidenceItem`; downstream code never handles SQL rows or k
 ```mermaid
 flowchart TD
     API[FastAPI intake] --> G[LangGraph StateGraph]
-    G --> CE[model: classify + extract]
-    CE -->|missing identity| MI[safe missing-identity review]
-    CE -->|identity available| P[model: investigation plan]
+    G --> CE[model: classify + extract + route]
+    CE -->|conversational| CR[direct conversational response]
+    CE -->|missing_information| MI[request required fields]
+    CE -->|investigation_required| P[model: investigation plan]
     P --> R[bounded retrieval]
     R --> CD[CustomerDataRepository]
     R --> CK[CachedKnowledgeRepository]
-    CK --> K[LocalKnowledgeRepository]
+    CK --> K[FAISS KnowledgeRepository]
     CK --> C[(CacheRepository\nreference: SQLite TTL)]
     CD --> DB[(CustomerDataRepository\nreference: SQLite)]
     R --> F[evidence fusion + rerank]
     F --> D[model: cited draft]
     D --> RV[model: independent review]
     RV -->|targeted reinvestigation| P
-    MI --> RP[deterministic risk policy]
+    CR --> RP[deterministic risk policy]
+    MI --> RP
     RV -->|pass or escalate| RP
     RP -->|low| A[allowlisted ActionGateway\nreference: mock action]
     RP -->|medium/high| E[escalation\nreference: mock escalation]
@@ -45,7 +47,7 @@ flowchart TD
 2. **LangGraph orchestration** owns node order, conditional routing, thread-scoped checkpoints, and recursion limits.
 3. **Cognitive model nodes** own typed classification/extraction, planning, drafting, and review through `ModelGateway`.
 4. **Ports/contracts** define customer data, knowledge, action, audit, and cache behavior.
-5. **Adapters** implement the ports. The reference adapters own SQLite, Markdown parsing, TTL caching, and mock action details; operational adapters can replace them independently.
+5. **Adapters** implement the ports. The reference adapters own SQLite, trusted Markdown-to-FAISS indexing, deterministic reference embeddings, TTL caching, and mock action details; operational adapters can replace them independently.
 6. **Configuration** fixes budgets and provider selections before a run begins.
 
 ## 3. End-to-end lifecycle
@@ -53,17 +55,18 @@ flowchart TD
 1. `POST /tickets/investigate` validates `TicketInput`.
 2. `SupportWorkflow.run` allocates a unique run/thread ID and persists the fixed budget snapshot.
 3. LangGraph invokes `intake` and records model/output controls in the audit stream.
-4. `classify_extract` invokes the configured model and emits validated classification and extraction data.
-5. A conditional edge routes missing identity directly to a safe review; no repositories are queried.
-6. Otherwise, `plan` selects only allowlisted domain operations. The model never receives arbitrary SQL access.
-7. `retrieve` enforces tool-call and result-count ceilings. Knowledge reads use the read-through TTL cache.
-8. Evidence is deduplicated, reranked, and truncated to both item and character ceilings.
-9. `draft` invokes the model for a customer response, internal rationale, cited claims, unresolved questions, and a proposed action.
-10. `review` independently checks support, citations, policy, contradictions, and request coverage. An `investigate` decision routes back to planning with the prior review and current evidence.
-11. Reinvestigation stops on pass, escalation, model/tool/iteration limits, repeated queries, or lack of new evidence.
-12. `risk` applies deterministic policy to the reviewed model proposal. The model cannot lower this risk floor.
-13. `act` invokes an allowlisted action through `ActionGateway`. The reference gateway records mock actions only; high-risk and unsupported cases become reference mock escalations.
-14. `finalize` bounds response size, persists the typed result, and leaves ordered events available through the audit API.
+4. `classify_extract` invokes the configured model and emits a validated route plus classification and extraction data.
+5. `conversational` returns the model's bounded greeting, thanks, farewell, or capability response without repository access.
+6. `missing_information` asks only for the identifiers or details required to investigate; it also performs no repository access.
+7. `investigation_required` continues to `plan`, which selects only allowlisted domain operations. The model never receives arbitrary SQL access.
+8. `retrieve` enforces tool-call and result-count ceilings. Knowledge reads use cached FAISS semantic search.
+9. Evidence is deduplicated, reranked, and truncated to both item and character ceilings.
+10. `draft` invokes the model for a customer response, internal rationale, cited claims, unresolved questions, and a proposed action.
+11. `review` independently checks support, citations, policy, contradictions, and request coverage. An `investigate` decision routes back to planning with the prior review and current evidence.
+12. Reinvestigation stops on pass, escalation, model/tool/iteration limits, repeated queries, or lack of new evidence.
+13. `risk` applies deterministic policy to the reviewed model proposal. The model cannot lower this risk floor.
+14. `act` invokes an allowlisted action through `ActionGateway`. The reference gateway records mock actions only; high-risk and unsupported cases become reference mock escalations.
+15. `finalize` bounds response size, persists the typed result, and leaves ordered events available through the audit API.
 
 ## 4. LangGraph design
 
@@ -73,7 +76,8 @@ The graph is built in `workflow/graph.py` with `StateGraph(GraphState)`. Its nod
 |---|---|---|
 | `intake` | Audit immutable controls and identity presence | `classify_extract` |
 | `classify_extract` | Typed category, intent, keywords, missing fields | conditional edge |
-| `missing_identity` | Build an evidence-safe escalation draft | `risk` |
+| `conversational` | Return a simple direct response with no retrieval | `risk` |
+| `missing_information` | Ask for required identifiers/details with no retrieval | `risk` |
 | `plan` | Select allowlisted domain queries | `retrieve` |
 | `retrieve` | Budgeted tools, cache accounting, evidence bounding | `draft` |
 | `draft` | Structured evidence-grounded response and action proposal | `review` |
@@ -112,7 +116,7 @@ The host must pass already-authorized identifiers into `TicketInput`. The workfl
 | Collaborator | Required behavior | Reference implementation | Typical integration |
 |---|---|---|---|
 | `CustomerDataRepository` | Return typed customer/account facts scoped to the supplied identity | SQLite deterministic scenarios | application database or customer-data API |
-| `KnowledgeRepository` | Return versioned policy/guidance hits with provenance | Markdown lexical search | vector store, managed search, or knowledge service |
+| `KnowledgeRepository` | Return versioned policy/guidance hits with provenance | trusted local FAISS semantic search | vector store, managed search, or knowledge service |
 | `ModelGateway` | Return strict structured node outputs and usage | local/OpenAI `ChatOpenAI` integration | local llama.cpp for development; OpenAI endpoint for hosted execution |
 | `CacheRepository` | TTL get/set/prune by namespace | SQLite TTL table | Redis or another shared cache |
 | LangGraph checkpointer | Save graph super-step state by `thread_id` | `InMemorySaver` | durable LangGraph saver when resume is required |
@@ -133,7 +137,9 @@ customer-support workflow service (FastAPI + LangGraph)
         └── action or escalation service
 ```
 
-The service boundary is the existing HTTP API. `POST /tickets/investigate` executes a run synchronously in the current implementation; `GET /runs/{run_id}` and `/events` expose the outcome and trace. The caller owns external ticket status changes and decides how to present the returned answer or escalation.
+The service boundary is the existing HTTP API. The client calls `POST /tickets/investigate` once. HTTP content negotiation selects only the response representation: JSON is the default, while `Accept: text/event-stream` streams fixed progress events followed by the final typed result. Both modes execute the same `SupportWorkflow.run` path and create one run. `GET /runs/{run_id}` and `/events` expose the persisted outcome and trace. The caller owns external ticket status changes and decides how to present the returned answer or escalation.
+
+SSE improves customer feedback during model and retrieval latency; it is not background execution. The POST connection remains open until a final `result` or `error` event. Stable progress stages are `accepted`, `classifying`, `responding` or `needs_information`, `planning`, `retrieving`, `drafting`, `reviewing`, `assessing_risk`, `finalizing`, and `completed`, depending on the selected route. Browsers should consume this POST response with streaming `fetch`; the native `EventSource` API cannot send the required POST body. A future queued architecture would instead create a run and expose a separate GET event stream, but that is intentionally not the contract of this synchronous workflow.
 
 ### Shape B: module inside a monolith
 
@@ -161,6 +167,12 @@ The monolith may reuse its dependency injection, identity context, database pool
 6. The workflow returns `FinalResult` and persists ordered audit events.
 7. The host updates its ticket, response channel, UI, or queue based on the returned outcome.
 
+### Human escalation and action mapping
+
+Human escalation is terminal for this graph, not a paused human-in-the-loop interrupt. When the workflow cannot reach a supported outcome, the integrated `ActionGateway` should register a support ticket, attach the conversation and investigation summaries, evidence references, unresolved questions, risk reasons, and `run_id`, and tell the customer that support will continue over email. The support team then owns any later refund, rejection, information request, or account action outside this workflow.
+
+The checked-in gateway records this as a mock escalation. An application maps it to its existing ticketing and communication strategy. Ticket registration may call the ticketing system synchronously, or it may atomically persist/enqueue an idempotent delivery request and return after queue acceptance. That choice belongs to the host architecture and does not change the graph's terminal escalation semantics.
+
 ## 6. Module ownership
 
 | Path | Owns | Must not own |
@@ -176,7 +188,7 @@ The monolith may reuse its dependency injection, identity context, database pool
 | `services/prompts.py` | versioned node instructions and untrusted-data framing | provider credentials or side effects |
 | `adapters/models.py` | local/OpenAI structured calls, validation repair, usage and response caching | risk decisions or actions |
 | `adapters/sqlite.py` | reference schema, SQL translation, mock action idempotency, audit, cache storage | graph routing |
-| `adapters/knowledge.py` | reference Markdown parsing and lexical search | action decisions |
+| `adapters/knowledge.py` | trusted Markdown loading, deterministic reference embeddings, FAISS indexing/search | action decisions |
 | `adapters/cache.py` | provider-neutral cache decoration; reference stable keys and read-through behavior | policy decisions |
 | `bootstrap.py` | validated provider selection and dependency wiring | workflow logic |
 
@@ -203,12 +215,20 @@ Control vectors are independent levers that constrain cost, latency, behavior, d
 | Cache size | `CACHE_MAX_ENTRIES=1000` | prune after write | oldest entries evicted |
 | Refund value | `MAX_ACTION_AMOUNT_MINOR=5000` | deterministic risk policy | high-value escalation |
 | Action type | fixed allowlist | risk policy and typed action model | unknown action cannot execute |
-| Identity | customer ID required | conditional graph edge and risk policy | zero-tool safe escalation |
+| Identity/details | identifiers required for investigation | classification route | zero-tool `missing_information` response |
 | Idempotency | ticket + normalized action hash | `ActionGateway`; mock adapter in reference stack | return prior action; no duplicate mutation |
 
 `MODEL_MAX_OUTPUT_TOKENS` is deliberately named after the semantic control, not a particular SDK keyword. The model integration maps it to the LangChain chat-model limit and reports returned usage into `BudgetUsage`.
 
 ## 8. Caching architecture
+
+### FAISS reference index and ingestion boundary
+
+`scripts/seed_knowledge.py` loads the trusted Markdown documents under `data/knowledge`, splits them into bounded overlapping chunks, embeds them with `DeterministicSupportEmbeddings`, and persists a local FAISS index. `FaissKnowledgeRepository` loads only this locally created index and converts similarity results into provenance-bearing `EvidenceItem` objects. Because LangChain's FAISS metadata uses pickle-backed persistence, indexes from downloaded or otherwise untrusted sources must never be loaded with deserialization enabled.
+
+The deterministic embeddings normalize common support concepts and produce reproducible vectors for reference tests; they are not prescribed for an integrated application. The application may provide its chosen embedding model and vector/search system while preserving `KnowledgeRepository` behavior and evidence metadata.
+
+Asynchronous document ingestion is outside the ticket-execution workflow. A larger system can operate a separate ingestion service that parses, chunks, embeds, versions, validates, and publishes knowledge indexes. The support workflow only consumes the published searchable corpus. The synchronous seed command exists to create stable local data for development and evaluation.
 
 The cache is an optimization, never an authority. Its behavior is defined at the contract/decorator boundary rather than by SQLite:
 
@@ -251,6 +271,7 @@ There are three deliberately separate persistence concepts, each exposed through
 ```powershell
 python -m uv sync
 python -m uv run --no-cache --no-sync python scripts/seed_data.py
+python -m uv run --no-cache --no-sync python scripts/seed_knowledge.py
 python -m uv run --no-cache --no-sync python scripts/run_demo.py
 python -m uv run --no-cache --no-sync pytest -q --basetemp .pytest-tmp
 python -m uv run --no-cache --no-sync uvicorn support_agent.api.app:app --reload
@@ -259,6 +280,8 @@ python -m uv run --no-cache --no-sync uvicorn support_agent.api.app:app --reload
 `--no-cache --no-sync` is useful on this Windows environment when the global uv cache is inaccessible; normal installations can use `uv run` after `uv sync`.
 
 Application execution requires a configured model endpoint. `.env.example` shows a generic local OpenAI-compatible configuration. A live llama.cpp run was also verified against `http://127.0.0.1:8080/v1` using its reported model ID. Tests inject `ScriptedModel` and do not require a server.
+
+The labeled corpus in `evals/cases.jsonl` currently contains 24 cases across conversational, missing-information, billing, subscription, technical, account-security, escalation, action, risk, evidence, and forbidden-claim behavior. Run selected or bounded live cases with `scripts/run_evals.py`; expand stable case IDs as business scenarios are added.
 
 ## 12. Extension procedure
 
@@ -272,9 +295,9 @@ The surrounding host application supplies ordinary software and platform concern
 
 Current workflow and integration limitations:
 
-- Graph checkpoints are in-memory; production resume requires a durable saver.
-- The model-backed duplicate-charge path has been exercised end to end against a local llama.cpp endpoint; broader live scenario evaluation remains useful.
-- Knowledge search is lexical; embeddings/reranking remain adapter extensions.
-- The checked-in action gateway is mock-only by design; real gateways require approval and operational controls.
-- The complete 30–50 case evaluation suite remains a next milestone.
+- Graph checkpoints are process-local, which is sufficient for the current non-paused flow; a durable saver is needed only if resumable approval or long-running recovery is introduced.
+- Conversational, missing-information, and FAISS-backed duplicate-charge paths have been exercised against the local llama.cpp endpoint; broader live scenario evaluation remains useful.
+- FAISS uses deterministic reference embeddings; integrated applications can supply their selected embedding and search implementation.
+- The checked-in action gateway records mock outcomes; integrated applications map them to existing ticketing, email, escalation, refund, or CRM strategies.
+- The labeled evaluation set contains 24 starter cases and should grow with business coverage.
 - Docker files are present but still require runtime verification on a Docker-capable host.

@@ -19,7 +19,7 @@ class TicketInput(BaseModel):
 
 
 class TicketClassification(BaseModel):
-    category: Literal["billing", "subscription", "technical", "account", "general"]
+    category: Literal["billing", "subscription", "technical", "account", "general", "conversational", "greeting"]
     subcategory: str
     urgency: Literal["low", "normal", "high"] = "normal"
     sentiment: Literal["neutral", "frustrated", "angry"] = "neutral"
@@ -34,12 +34,14 @@ class TicketExtraction(BaseModel):
 
 
 class ClassificationExtraction(BaseModel):
+    route: Literal["conversational", "investigation_required", "missing_information"]
     classification: TicketClassification
     extraction: TicketExtraction
+    direct_response: str | None = None
 
 
 class InvestigationStep(BaseModel):
-    tool: Literal["get_customer", "list_transactions", "list_refunds", "knowledge_search"]
+    tool: Literal["get_customer", "get_active_subscription", "list_transactions", "list_refunds", "list_recent_tickets", "knowledge_search"]
     arguments: dict[str, Any]
     reason: str
 
@@ -131,6 +133,8 @@ class ModelRiskSignals(BaseModel):
 class FinalResult(BaseModel):
     run_id: str
     ticket_id: str
+    route: Literal["conversational", "investigation_required", "missing_information"] | None = None
+    classification: TicketClassification | None = None
     status: Literal["acted", "escalated", "failed"]
     answer: str
     evidence: list[EvidenceItem]

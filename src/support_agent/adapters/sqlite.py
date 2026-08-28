@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,customer_id TEXT NO
 CREATE TABLE IF NOT EXISTS transactions(id TEXT PRIMARY KEY,customer_id TEXT NOT NULL,subscription_id TEXT,amount_minor INTEGER NOT NULL,currency TEXT NOT NULL,type TEXT NOT NULL,status TEXT NOT NULL,occurred_at TEXT NOT NULL,external_ref TEXT,FOREIGN KEY(customer_id) REFERENCES customers(id));
 CREATE INDEX IF NOT EXISTS idx_transactions_customer_time ON transactions(customer_id,occurred_at);
 CREATE TABLE IF NOT EXISTS refunds(id TEXT PRIMARY KEY,transaction_id TEXT NOT NULL,customer_id TEXT NOT NULL,amount_minor INTEGER NOT NULL,status TEXT NOT NULL,reason TEXT,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY,customer_id TEXT,category TEXT NOT NULL,summary TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,resolved_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_tickets_customer_time ON tickets(customer_id,created_at);
 CREATE TABLE IF NOT EXISTS mock_actions(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,type TEXT NOT NULL,payload_json TEXT NOT NULL,idempotency_key TEXT UNIQUE NOT NULL,status TEXT NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS workflow_runs(run_id TEXT PRIMARY KEY,ticket_id TEXT NOT NULL,status TEXT NOT NULL,state_json TEXT NOT NULL,started_at TEXT DEFAULT CURRENT_TIMESTAMP,finished_at TEXT);
 CREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL,node TEXT NOT NULL,event_type TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
@@ -58,12 +60,28 @@ class SQLiteStore:
         rows = await asyncio.to_thread(query)
         return [EvidenceItem(evidence_id=f"ev_txn_{r['id']}", source_type="structured", source_ref=f"transactions/{r['id']}", title="Customer transaction", content=f"{r['currency']} {r['amount_minor']/100:.2f} {r['type']} {r['status']} on {r['occurred_at']} (reference {r['external_ref']}).", occurred_at=r["occurred_at"], retrieval_score=0.9, metadata={"customer_id": customer_id, "transaction_id": r["id"], "amount_minor": r["amount_minor"], "currency": r["currency"], "status": r["status"], "external_ref": r["external_ref"]}) for r in rows]
 
+    async def get_subscription_evidence(self, customer_id: str) -> list[EvidenceItem]:
+        def query():
+            with self._connect() as db:
+                return db.execute("SELECT * FROM subscriptions WHERE customer_id=? ORDER BY started_at DESC LIMIT 1", (customer_id,)).fetchone()
+        row = await asyncio.to_thread(query)
+        if not row:
+            return []
+        return [EvidenceItem(evidence_id=f"ev_subscription_{row['id']}", source_type="structured", source_ref=f"subscriptions/{row['id']}", title="Customer subscription", content=f"Plan {row['plan']} is {row['status']}; renewal {row['renewal_at']}; cancelled {row['cancelled_at'] or 'not cancelled'}.", retrieval_score=0.95, metadata={"customer_id": customer_id, "subscription_id": row["id"], "plan": row["plan"], "status": row["status"], "renewal_at": row["renewal_at"], "cancelled_at": row["cancelled_at"]})]
+
     async def list_refund_evidence(self, customer_id: str) -> list[EvidenceItem]:
         def query():
             with self._connect() as db:
                 return db.execute("SELECT * FROM refunds WHERE customer_id=? ORDER BY created_at DESC LIMIT 20", (customer_id,)).fetchall()
         rows = await asyncio.to_thread(query)
         return [EvidenceItem(evidence_id=f"ev_refund_{r['id']}", source_type="structured", source_ref=f"refunds/{r['id']}", title="Refund record", content=f"Refund of USD {r['amount_minor']/100:.2f} is {r['status']} for transaction {r['transaction_id']}.", occurred_at=r["created_at"], retrieval_score=0.9, metadata={"transaction_id": r["transaction_id"], "status": r["status"]}) for r in rows]
+
+    async def list_ticket_evidence(self, customer_id: str) -> list[EvidenceItem]:
+        def query():
+            with self._connect() as db:
+                return db.execute("SELECT * FROM tickets WHERE customer_id=? ORDER BY created_at DESC LIMIT 10", (customer_id,)).fetchall()
+        rows = await asyncio.to_thread(query)
+        return [EvidenceItem(evidence_id=f"ev_ticket_{r['id']}", source_type="structured", source_ref=f"tickets/{r['id']}", title="Prior support ticket", content=f"{r['category']} ticket is {r['status']}: {r['summary']}", occurred_at=r["created_at"], retrieval_score=0.8, metadata={"customer_id": customer_id, "ticket_id": r["id"], "category": r["category"], "status": r["status"]}) for r in rows]
 
     async def create_run(self, run_id: str, ticket_id: str, budgets: dict[str, int]) -> None:
         await asyncio.to_thread(self._write, "INSERT INTO workflow_runs(run_id,ticket_id,status,state_json) VALUES(?,?,?,?)", (run_id, ticket_id, "received", json.dumps({"budgets": budgets})))

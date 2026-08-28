@@ -13,8 +13,10 @@ load_dotenv()
 class Settings:
     customer_data_backend: str = "sqlite"
     customer_data_dsn: Path = Path("data/support.db")
-    knowledge_backend: str = "local"
+    knowledge_backend: str = "faiss"
     knowledge_path: Path = Path("data/knowledge")
+    knowledge_index_path: Path = Path("data/faiss_index")
+    knowledge_top_k: int = 5
     model_provider: str = "local"
     model_name: str = "qwen3:8b"
     model_base_url: str | None = "http://localhost:11434/v1"
@@ -46,8 +48,10 @@ class Settings:
         return cls(
             customer_data_backend=os.getenv("CUSTOMER_DATA_BACKEND", "sqlite"),
             customer_data_dsn=Path(os.getenv("CUSTOMER_DATA_DSN", "data/support.db")),
-            knowledge_backend=os.getenv("KNOWLEDGE_BACKEND", "local"),
+            knowledge_backend=os.getenv("KNOWLEDGE_BACKEND", "faiss"),
             knowledge_path=Path(os.getenv("KNOWLEDGE_PATH", "data/knowledge")),
+            knowledge_index_path=Path(os.getenv("KNOWLEDGE_INDEX_PATH", "data/faiss_index")),
+            knowledge_top_k=int(os.getenv("KNOWLEDGE_TOP_K", "5")),
             model_provider=os.getenv("MODEL_PROVIDER", "local"),
             model_name=os.getenv("MODEL_NAME", "qwen3:8b"),
             model_base_url=os.getenv("MODEL_BASE_URL", "http://localhost:11434/v1") or None,
@@ -78,7 +82,7 @@ class Settings:
     def validate(self) -> None:
         expected = {
             "customer_data_backend": (self.customer_data_backend, {"sqlite"}),
-            "knowledge_backend": (self.knowledge_backend, {"local"}),
+            "knowledge_backend": (self.knowledge_backend, {"faiss"}),
             "model_provider": (self.model_provider, {"local", "openai"}),
             "action_backend": (self.action_backend, {"mock"}),
             "audit_backend": (self.audit_backend, {"sqlite"}),
@@ -89,6 +93,8 @@ class Settings:
                 raise ValueError(f"Unsupported {name}={value!r}; expected one of {sorted(allowed)}")
         if min(self.max_iterations, self.max_tool_calls, self.max_retrieved_items, self.max_reranked_items) < 1:
             raise ValueError("Workflow budgets must be positive")
+        if self.knowledge_top_k < 1:
+            raise ValueError("KNOWLEDGE_TOP_K must be positive")
         if min(self.model_max_output_tokens, self.model_timeout_seconds, self.model_max_calls, self.max_ticket_characters, self.max_evidence_characters, self.max_response_characters, self.graph_recursion_limit) < 1:
             raise ValueError("Model, content, and graph controls must be positive")
         if not 0 <= self.model_temperature <= 2:

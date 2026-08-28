@@ -4,4 +4,4 @@ __pycache__/
 *.py[cod]
 .env
 data/*.db
-
+data/faiss_index/

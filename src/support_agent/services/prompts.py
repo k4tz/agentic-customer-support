@@ -22,11 +22,19 @@ def _json(value: BaseModel | list[EvidenceItem] | None) -> str:
 
 
 def classification_prompt(ticket: TicketInput) -> str:
-    return f"Classify the ticket and extract intent, entities, search keywords, and required missing identifiers.\nTICKET_DATA={_json(ticket)}"
+    return f"""Classify the ticket into exactly one route and extract intent, entities, search keywords, and required missing identifiers.
+
+Routes:
+- conversational: greetings, thanks, farewells, or questions about what the assistant can do that require no customer facts or policy. Provide a short direct_response. Never use this route for a substantive support request.
+- investigation_required: a support request with enough identifying information to query customer data. direct_response must be null.
+- missing_information: a substantive support request that cannot be investigated safely because a required identifier or detail is absent. List required_missing_fields and provide a concise direct_response asking only for those fields.
+
+Never answer account status, policy, billing, subscription, or troubleshooting questions directly from classification.
+TICKET_DATA={_json(ticket)}"""
 
 
 def planning_prompt(ticket: TicketInput, analysis: ClassificationExtraction, evidence: list[EvidenceItem], review: ReviewResult | None, iteration: int) -> str:
-    return f"""Create a small targeted investigation plan using only get_customer, list_transactions, list_refunds, and knowledge_search.
+    return f"""Create a small targeted investigation plan using only get_customer, get_active_subscription, list_transactions, list_refunds, list_recent_tickets, and knowledge_search.
 Never emit SQL. For follow-up iterations, address the review issue and avoid repeating the same query.
 ITERATION={iteration}\nTICKET_DATA={_json(ticket)}\nANALYSIS={_json(analysis)}\nCURRENT_EVIDENCE={_json(evidence)}\nPRIOR_REVIEW={_json(review)}"""
 
@@ -41,4 +49,3 @@ def review_prompt(ticket: TicketInput, draft: ResolutionDraft, evidence: list[Ev
     return f"""Review the draft for claim support, citation validity, policy compliance, contradictions, and whether it addresses the request.
 Choose pass, investigate, or escalate. If investigate, provide one precise next_investigation question. Never pass unsupported claims.
 TICKET_DATA={_json(ticket)}\nDRAFT={_json(draft)}\nEVIDENCE={_json(evidence)}"""
-

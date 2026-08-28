@@ -29,17 +29,19 @@ class SupportWorkflow:
     def __init__(self, settings: Settings, customer_data: CustomerDataRepository, knowledge: KnowledgeRepository, model: ModelGateway, actions: ActionGateway, audit: AuditRepository):
         self.settings, self.customer_data, self.knowledge = settings, customer_data, knowledge
         self.model, self.actions, self.audit = model, actions, audit
+        self._progress_sinks: dict[str, Callable[[dict], Awaitable[None]]] = {}
         self.graph = self._build_graph()
 
     def _build_graph(self):
         builder = StateGraph(GraphState)
-        nodes = {"intake": self._intake, "classify_extract": self._classify, "missing_identity": self._missing_identity, "plan": self._plan, "retrieve": self._retrieve, "draft": self._draft, "review": self._review, "risk": self._risk, "act": self._act, "finalize": self._finalize}
+        nodes = {"intake": self._intake, "classify_extract": self._classify, "conversational": self._conversational, "missing_information": self._missing_information, "plan": self._plan, "retrieve": self._retrieve, "draft": self._draft, "review": self._review, "risk": self._risk, "act": self._act, "finalize": self._finalize}
         for name, node in nodes.items():
             builder.add_node(name, node)
         builder.add_edge(START, "intake")
         builder.add_edge("intake", "classify_extract")
-        builder.add_conditional_edges("classify_extract", self._after_classify, {"missing_identity": "missing_identity", "plan": "plan", "risk": "risk"})
-        builder.add_edge("missing_identity", "risk")
+        builder.add_conditional_edges("classify_extract", self._after_classify, {"conversational": "conversational", "missing_information": "missing_information", "plan": "plan", "risk": "risk"})
+        builder.add_edge("conversational", "risk")
+        builder.add_edge("missing_information", "risk")
         builder.add_conditional_edges("plan", lambda s: "risk" if s["workflow"].errors else "retrieve", {"retrieve": "retrieve", "risk": "risk"})
         builder.add_edge("retrieve", "draft")
         builder.add_edge("draft", "review")
@@ -49,27 +51,42 @@ class SupportWorkflow:
         builder.add_edge("finalize", END)
         return builder.compile(checkpointer=InMemorySaver())
 
-    async def run(self, ticket: TicketInput) -> FinalResult:
+    async def run(self, ticket: TicketInput, progress: Callable[[dict], Awaitable[None]] | None = None) -> FinalResult:
         if len(ticket.subject) + len(ticket.message) > self.settings.max_ticket_characters:
             raise ValueError(f"Ticket content exceeds MAX_TICKET_CHARACTERS={self.settings.max_ticket_characters}")
         state = WorkflowState(run_id=f"run_{uuid4().hex}", ticket=ticket)
+        if progress is not None:
+            self._progress_sinks[state.run_id] = progress
         budgets = {"iterations": self.settings.max_iterations, "tool_calls": self.settings.max_tool_calls, "retrieved_items": self.settings.max_retrieved_items, "model_calls": self.settings.model_max_calls}
         await self.audit.create_run(state.run_id, ticket.ticket_id, budgets)
-        output = await self.graph.ainvoke({"workflow": state, "result": None}, {"configurable": {"thread_id": state.run_id}, "recursion_limit": self.settings.graph_recursion_limit})
-        return output["result"]
+        try:
+            output = await self.graph.ainvoke({"workflow": state, "result": None}, {"configurable": {"thread_id": state.run_id}, "recursion_limit": self.settings.graph_recursion_limit})
+            return output["result"]
+        finally:
+            self._progress_sinks.pop(state.run_id, None)
 
     async def _intake(self, gs: GraphState) -> dict:
         state = gs["workflow"]
+        await self._progress(state, "accepted", "Your message has been received.")
         await self._event(state, "intake", "completed", {"customer_id_present": bool(state.ticket.customer_id), "output_controls": model_call_policy(self.settings).model_dump(mode="json")})
         return {"workflow": state}
 
     async def _classify(self, gs: GraphState) -> dict:
         state = gs["workflow"]
+        await self._progress(state, "classifying", "Understanding your request.")
         try:
             result = await self._model(state, "classify_extract", lambda: self.model.classify_extract(state.ticket))
+            state.classification_result = result.value
             state.classification, state.extraction = result.value.classification, result.value.extraction
             if not state.ticket.customer_id and "customer_id" not in state.extraction.required_missing_fields:
-                state.extraction.required_missing_fields.append("customer_id")
+                if result.value.route == "investigation_required":
+                    state.extraction.required_missing_fields.append("customer_id")
+                    result.value.route = "missing_information"
+                    result.value.direct_response = "Please provide your customer ID so I can investigate this request safely."
+            if result.value.route in {"conversational", "missing_information"} and not result.value.direct_response:
+                raise ValueError(f"{result.value.route} classification requires direct_response")
+            if result.value.route == "missing_information" and not state.extraction.required_missing_fields:
+                raise ValueError("missing_information classification requires required_missing_fields")
             await self._event(state, "classify_extract", "completed", {"category": state.classification.category, "intent": state.extraction.intent, "model": result.model})
         except Exception as exc:
             await self._fail(state, "classify_extract", exc)
@@ -80,16 +97,28 @@ class SupportWorkflow:
         state = gs["workflow"]
         if state.errors:
             return "risk"
-        return "missing_identity" if state.extraction.required_missing_fields else "plan"
+        route = state.classification_result.route if state.classification_result is not None else None
+        if route is None:
+            route = "missing_information" if state.extraction.required_missing_fields else "plan"
+        return {"investigation_required": "plan"}.get(route, route)
 
-    async def _missing_identity(self, gs: GraphState) -> dict:
+    async def _conversational(self, gs: GraphState) -> dict:
         state = gs["workflow"]
-        self._escalate(state, "Customer identity is required before account-specific investigation.")
+        await self._progress(state, "responding", "Preparing a response.")
+        self._direct_response(state, state.classification_result.direct_response, "Conversational request answered without investigation.")
+        await self._event(state, "conversational", "completed", {"route": "conversational"})
+        return {"workflow": state}
+
+    async def _missing_information(self, gs: GraphState) -> dict:
+        state = gs["workflow"]
+        await self._progress(state, "needs_information", "A little more information is needed before investigation.")
+        self._direct_response(state, state.classification_result.direct_response, f"Missing required fields: {state.extraction.required_missing_fields}")
         await self._event(state, "review", "completed", state.review.model_dump(mode="json"))
         return {"workflow": state}
 
     async def _plan(self, gs: GraphState) -> dict:
         state = gs["workflow"]
+        await self._progress(state, "planning", "Planning the investigation.")
         try:
             result = await self._model(state, "plan", lambda: self.model.plan(state.ticket, self._analysis(state), state.evidence, state.review, state.budget.iterations + 1))
             state.investigation_plan = result.value
@@ -101,6 +130,7 @@ class SupportWorkflow:
 
     async def _retrieve(self, gs: GraphState) -> dict:
         state = gs["workflow"]
+        await self._progress(state, "retrieving", "Checking account records and support guidance.")
         state.status = "investigating"
         raw, before = list(state.evidence), set(state.evidence_fingerprints)
         for step in state.investigation_plan.steps:
@@ -113,10 +143,14 @@ class SupportWorkflow:
             state.budget.tool_calls += 1
             if step.tool == "get_customer":
                 found = await self.customer_data.get_customer_evidence(state.ticket.customer_id)
+            elif step.tool == "get_active_subscription":
+                found = await self.customer_data.get_subscription_evidence(state.ticket.customer_id)
             elif step.tool == "list_transactions":
                 found = await self.customer_data.list_transaction_evidence(state.ticket.customer_id)
             elif step.tool == "list_refunds":
                 found = await self.customer_data.list_refund_evidence(state.ticket.customer_id)
+            elif step.tool == "list_recent_tickets":
+                found = await self.customer_data.list_ticket_evidence(state.ticket.customer_id)
             else:
                 found = await self.knowledge.search(str(step.arguments["query"]))
                 if hasattr(self.knowledge, "last_cache_hit"):
@@ -135,16 +169,18 @@ class SupportWorkflow:
 
     async def _draft(self, gs: GraphState) -> dict:
         state = gs["workflow"]
+        await self._progress(state, "drafting", "Preparing an evidence-backed response.")
         try:
             result = await self._model(state, "draft", lambda: self.model.draft(state.ticket, self._analysis(state), state.evidence))
             state.draft = result.value
-            await self._event(state, "draft", "completed", {"claims": len(state.draft.claims), "proposed_action": state.draft.proposed_action.type, "model": result.model})
+            await self._event(state, "draft", "completed", {"claims": len(state.draft.claims), "proposed_action": state.draft.proposed_action.type, "action_parameters": state.draft.proposed_action.parameters, "model": result.model})
         except Exception as exc:
             await self._fail(state, "draft", exc)
         return {"workflow": state}
 
     async def _review(self, gs: GraphState) -> dict:
         state = gs["workflow"]
+        await self._progress(state, "reviewing", "Reviewing the response for accuracy and policy compliance.")
         if state.errors:
             return {"workflow": state}
         try:
@@ -173,6 +209,7 @@ class SupportWorkflow:
 
     async def _risk(self, gs: GraphState) -> dict:
         state = gs["workflow"]
+        await self._progress(state, "assessing_risk", "Checking whether the proposed outcome is safe.")
         if state.draft is None or state.review is None:
             self._escalate(state, state.errors[-1] if state.errors else "Workflow did not produce a reviewable draft.")
         action_issues = self._reconcile_action(state)
@@ -185,18 +222,22 @@ class SupportWorkflow:
 
     async def _act(self, gs: GraphState) -> dict:
         state = gs["workflow"]
+        await self._progress(state, "finalizing", "Finalizing the outcome.")
         action = state.draft.proposed_action if state.risk.decision == "execute" else ProposedAction(type="create_mock_escalation", parameters={"reason": state.risk.reasons, "ticket_id": state.ticket.ticket_id})
         key = hashlib.sha256(f"{state.ticket.ticket_id}:{json.dumps(action.model_dump(mode='json'), sort_keys=True)}".encode()).hexdigest()
         state.action_result = await self.actions.execute(state.run_id, action, key)
         state.status = "escalated" if state.action_result.status == "escalated" else "acted"
+        if state.action_result.status == "escalated" and state.action_result.mock:
+            state.draft.customer_response = "[Mock escalation] This request is beyond what the automated assistant can safely resolve. In an integrated application, a support ticket would be created and the support team would continue the conversation with you over email."
         await self._event(state, "act", "completed", state.action_result.model_dump(mode="json"))
         return {"workflow": state}
 
     async def _finalize(self, gs: GraphState) -> dict:
         state = gs["workflow"]
         state.draft.customer_response = bounded_text(state.draft.customer_response, self.settings.max_response_characters)
-        result = FinalResult(run_id=state.run_id, ticket_id=state.ticket.ticket_id, status=state.status, answer=state.draft.customer_response, evidence=state.evidence, review=state.review, risk=state.risk, action_result=state.action_result, budget=state.budget)
+        result = FinalResult(run_id=state.run_id, ticket_id=state.ticket.ticket_id, route=state.classification_result.route if state.classification_result else None, classification=state.classification, status=state.status, answer=state.draft.customer_response, evidence=state.evidence, review=state.review, risk=state.risk, action_result=state.action_result, budget=state.budget)
         await self.audit.finish_run(result)
+        await self._progress(state, "completed", "Your request has been processed.")
         return {"workflow": state, "result": result}
 
     async def _model(self, state: WorkflowState, node: str, call: Callable[[], Awaitable[ModelResult[T]]]) -> ModelResult[T]:
@@ -216,23 +257,38 @@ class SupportWorkflow:
         if not state.investigation_plan.steps:
             raise ValueError("Investigation plan contains no steps")
         for step in state.investigation_plan.steps:
-            if step.tool in {"get_customer", "list_transactions", "list_refunds"}:
+            if step.tool in {"get_customer", "get_active_subscription", "list_transactions", "list_refunds", "list_recent_tickets"}:
                 step.arguments = {"customer_id": state.ticket.customer_id}
             elif not str(step.arguments.get("query", "")).strip():
                 raise ValueError("knowledge_search requires a non-empty query")
 
     @staticmethod
     def _analysis(state: WorkflowState) -> ClassificationExtraction:
-        return ClassificationExtraction(classification=state.classification, extraction=state.extraction)
+        return state.classification_result
 
     @staticmethod
     def _citation_issues(state: WorkflowState) -> list[str]:
         valid = {item.evidence_id for item in state.evidence}
+        canonical = {}
+        for evidence_id in valid:
+            key = "".join(character for character in evidence_id.lower() if character.isalnum())
+            canonical.setdefault(key, []).append(evidence_id)
         issues = []
         for claim in state.draft.claims:
             if not claim.evidence_ids:
                 issues.append(f"Claim has no citations: {claim.text}")
-            unknown = [x for x in claim.evidence_ids if x not in valid]
+            reconciled = []
+            unknown = []
+            for evidence_id in claim.evidence_ids:
+                if evidence_id in valid:
+                    reconciled.append(evidence_id)
+                    continue
+                matches = canonical.get("".join(character for character in evidence_id.lower() if character.isalnum()), [])
+                if len(matches) == 1:
+                    reconciled.append(matches[0])
+                else:
+                    unknown.append(evidence_id)
+            claim.evidence_ids = reconciled + unknown
             if unknown:
                 issues.append(f"Claim cites unknown evidence: {unknown}")
         return issues
@@ -244,7 +300,18 @@ class SupportWorkflow:
         if action.type != "record_mock_refund":
             return []
         transaction_id = str(action.parameters.get("transaction_id", ""))
-        transactions = [item for item in state.evidence if item.source_ref == f"transactions/{transaction_id}" and item.metadata.get("status") == "settled"]
+        transaction_id = transaction_id.removeprefix("transactions/").removeprefix("ev_txn_")
+        settled = [item for item in state.evidence if item.source_ref.startswith("transactions/") and item.metadata.get("status") == "settled"]
+        transactions = [item for item in settled if item.source_ref == f"transactions/{transaction_id}"]
+        if not transactions and not transaction_id:
+            groups = {}
+            for item in settled:
+                key = (item.metadata.get("amount_minor"), item.metadata.get("currency"), item.metadata.get("external_ref"))
+                groups.setdefault(key, []).append(item)
+            duplicate_groups = [items for items in groups.values() if len(items) >= 2]
+            if len(duplicate_groups) == 1:
+                transactions = [max(duplicate_groups[0], key=lambda item: item.occurred_at)]
+                transaction_id = str(transactions[0].metadata["transaction_id"])
         if not transactions:
             return ["Proposed refund does not reference a cited settled transaction"]
         existing = [item for item in state.evidence if item.source_ref.startswith("refunds/") and item.metadata.get("status") in {"pending", "completed"}]
@@ -252,6 +319,7 @@ class SupportWorkflow:
             return ["An existing refund is already pending or completed"]
         action.parameters["amount_minor"] = int(transactions[0].metadata["amount_minor"])
         action.parameters["currency"] = str(transactions[0].metadata.get("currency", ""))
+        action.parameters["transaction_id"] = transaction_id
         return []
 
     def _bound(self, evidence):
@@ -273,6 +341,19 @@ class SupportWorkflow:
     def _escalate(state: WorkflowState, reason: str) -> None:
         state.draft = ResolutionDraft(customer_response="We could not complete a sufficiently supported automated resolution. A support specialist should review this ticket.", internal_summary=reason, claims=[], proposed_action=ProposedAction(type="create_mock_escalation"), unresolved_questions=[reason], confidence=1)
         state.review = ReviewResult(decision="escalate", checks={"claims_supported": False, "citations_valid": False, "policy_compliant": True, "contradictions_resolved": False, "request_addressed": False}, issues=[reason], confidence=1)
+
+    @staticmethod
+    def _direct_response(state: WorkflowState, response: str, summary: str) -> None:
+        state.draft = ResolutionDraft(customer_response=response, internal_summary=summary, claims=[], proposed_action=ProposedAction(type="send_mock_response"), confidence=1)
+        state.review = ReviewResult(decision="pass", checks={"claims_supported": True, "citations_valid": True, "policy_compliant": True, "contradictions_resolved": True, "request_addressed": True}, confidence=1)
+
+    async def _progress(self, state: WorkflowState, stage: str, message: str) -> None:
+        sink = self._progress_sinks.get(state.run_id)
+        if sink is not None:
+            try:
+                await sink({"run_id": state.run_id, "stage": stage, "message": message})
+            except Exception:
+                pass
 
     async def _event(self, state: WorkflowState, node: str, event_type: str, payload: dict) -> None:
         await self.audit.append_event(AuditEvent(run_id=state.run_id, node=node, event_type=event_type, payload=payload))

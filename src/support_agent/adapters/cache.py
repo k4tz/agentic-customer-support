@@ -22,7 +22,7 @@ class CachedKnowledgeRepository:
         self.last_cache_hit = False
 
     async def search(self, query: str, limit: int = 5) -> list[EvidenceItem]:
-        key = stable_cache_key({"query": query.strip().lower(), "limit": limit, "schema": 1})
+        key = stable_cache_key({"query": query.strip().lower(), "limit": limit, "schema": 2})
         cached = await self.cache.get("knowledge-search", key)
         if cached is not None:
             self.last_cache_hit = True
