@@ -4,7 +4,8 @@ A bounded customer-support investigation workflow built with FastAPI, LangGraph,
 
 ## Features
 
-- Three-way model routing for conversational replies, investigation-required requests, and missing-information prompts.
+- Four-way model routing for conversational replies, investigation-required requests, missing-information prompts, and out-of-scope requests.
+- A deterministic scope guardrail that refuses unrelated coding, mathematics, general-knowledge, creative, and instruction-override requests without generating an answer.
 - Structured model calls for classification, extraction, planning, drafting, and review.
 - Bounded reinvestigation with iteration, tool-call, model-call, evidence, token, and output limits.
 - Separate customer-data and business-knowledge contracts with shared evidence provenance.
@@ -15,7 +16,8 @@ A bounded customer-support investigation workflow built with FastAPI, LangGraph,
 - Local OpenAI-compatible model support and OpenAI configuration through the same model integration.
 - Persisted FAISS semantic retrieval seeded from versioned Markdown guidance.
 - Deterministic SQLite and mock-action reference implementations for development and testing.
-- A 24-case labeled evaluation dataset and live-model evaluation runner.
+- Optional LangSmith graph/model tracing with per-run tags and correlation metadata.
+- A 27-case labeled evaluation dataset and live-model evaluation runner.
 
 Architecture, integration boundaries, service and monolith deployment shapes, module ownership, contracts, control vectors, caching, persistence, and extension guidance are documented in [docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md).
 
@@ -47,6 +49,8 @@ MODEL_STRUCTURED_METHOD=json_schema
 ```
 
 For OpenAI, set `MODEL_PROVIDER=openai`, provide `MODEL_NAME` and `MODEL_API_KEY`, and leave `MODEL_BASE_URL` empty. See [.env.example](.env.example) for workflow budgets, cache controls, output limits, and reference-adapter settings.
+
+To send LangGraph and nested model traces to LangSmith, set `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`, and optionally `LANGSMITH_PROJECT`. Tracing is disabled by default because traces may contain ticket, evidence, prompt, and response data; enable it only under the host application's data-handling and retention policy.
 
 ## Run
 

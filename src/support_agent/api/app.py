@@ -24,7 +24,7 @@ app = FastAPI(title="Agentic Customer Support", version="0.1.0", lifespan=lifesp
 @app.get("/health")
 async def health() -> dict:
     settings = get_settings()
-    return {"status": "ok", "orchestrator": "langgraph", "model_provider": settings.model_provider, "cache_backend": settings.cache_backend, "actions": "mock-only"}
+    return {"status": "ok", "orchestrator": "langgraph", "model_provider": settings.model_provider, "cache_backend": settings.cache_backend, "actions": "mock-only", "langsmith_tracing": settings.langsmith_tracing, "langsmith_project": settings.langsmith_project if settings.langsmith_tracing else None}
 
 
 def _sse(event: str, payload: dict) -> str:

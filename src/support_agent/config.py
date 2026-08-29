@@ -42,6 +42,9 @@ class Settings:
     max_evidence_characters: int = 16_000
     max_response_characters: int = 6_000
     graph_recursion_limit: int = 30
+    langsmith_tracing: bool = False
+    langsmith_project: str = "agentic-customer-support"
+    langsmith_api_key: str | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -77,6 +80,9 @@ class Settings:
             max_evidence_characters=int(os.getenv("MAX_EVIDENCE_CHARACTERS", "16000")),
             max_response_characters=int(os.getenv("MAX_RESPONSE_CHARACTERS", "6000")),
             graph_recursion_limit=int(os.getenv("GRAPH_RECURSION_LIMIT", "30")),
+            langsmith_tracing=os.getenv("LANGSMITH_TRACING", "false").lower() in {"1", "true", "yes"},
+            langsmith_project=os.getenv("LANGSMITH_PROJECT", "agentic-customer-support"),
+            langsmith_api_key=os.getenv("LANGSMITH_API_KEY") or None,
         )
 
     def validate(self) -> None:
@@ -105,3 +111,7 @@ class Settings:
             raise ValueError("MODEL_API_KEY is required for MODEL_PROVIDER=openai")
         if self.model_structured_method not in {"json_schema", "function_calling", "json_mode"}:
             raise ValueError("MODEL_STRUCTURED_METHOD must be json_schema, function_calling, or json_mode")
+        if self.langsmith_tracing and not self.langsmith_api_key:
+            raise ValueError("LANGSMITH_API_KEY is required when LANGSMITH_TRACING=true")
+        if self.langsmith_tracing and not self.langsmith_project.strip():
+            raise ValueError("LANGSMITH_PROJECT must not be empty when tracing is enabled")

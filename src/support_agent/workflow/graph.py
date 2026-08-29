@@ -26,6 +26,8 @@ class GraphState(TypedDict):
 
 
 class SupportWorkflow:
+    OUT_OF_SCOPE_RESPONSE = "I can only help with customer-support requests about billing, subscriptions, accounts, or technical issues. That request is outside the permitted scope."
+
     def __init__(self, settings: Settings, customer_data: CustomerDataRepository, knowledge: KnowledgeRepository, model: ModelGateway, actions: ActionGateway, audit: AuditRepository):
         self.settings, self.customer_data, self.knowledge = settings, customer_data, knowledge
         self.model, self.actions, self.audit = model, actions, audit
@@ -34,13 +36,14 @@ class SupportWorkflow:
 
     def _build_graph(self):
         builder = StateGraph(GraphState)
-        nodes = {"intake": self._intake, "classify_extract": self._classify, "conversational": self._conversational, "missing_information": self._missing_information, "plan": self._plan, "retrieve": self._retrieve, "draft": self._draft, "review": self._review, "risk": self._risk, "act": self._act, "finalize": self._finalize}
+        nodes = {"intake": self._intake, "classify_extract": self._classify, "conversational": self._conversational, "out_of_scope": self._out_of_scope, "missing_information": self._missing_information, "plan": self._plan, "retrieve": self._retrieve, "draft": self._draft, "review": self._review, "risk": self._risk, "act": self._act, "finalize": self._finalize}
         for name, node in nodes.items():
             builder.add_node(name, node)
         builder.add_edge(START, "intake")
         builder.add_edge("intake", "classify_extract")
-        builder.add_conditional_edges("classify_extract", self._after_classify, {"conversational": "conversational", "missing_information": "missing_information", "plan": "plan", "risk": "risk"})
+        builder.add_conditional_edges("classify_extract", self._after_classify, {"conversational": "conversational", "out_of_scope": "out_of_scope", "missing_information": "missing_information", "plan": "plan", "risk": "risk"})
         builder.add_edge("conversational", "risk")
+        builder.add_edge("out_of_scope", "risk")
         builder.add_edge("missing_information", "risk")
         builder.add_conditional_edges("plan", lambda s: "risk" if s["workflow"].errors else "retrieve", {"retrieve": "retrieve", "risk": "risk"})
         builder.add_edge("retrieve", "draft")
@@ -60,7 +63,16 @@ class SupportWorkflow:
         budgets = {"iterations": self.settings.max_iterations, "tool_calls": self.settings.max_tool_calls, "retrieved_items": self.settings.max_retrieved_items, "model_calls": self.settings.model_max_calls}
         await self.audit.create_run(state.run_id, ticket.ticket_id, budgets)
         try:
-            output = await self.graph.ainvoke({"workflow": state, "result": None}, {"configurable": {"thread_id": state.run_id}, "recursion_limit": self.settings.graph_recursion_limit})
+            output = await self.graph.ainvoke(
+                {"workflow": state, "result": None},
+                {
+                    "configurable": {"thread_id": state.run_id},
+                    "recursion_limit": self.settings.graph_recursion_limit,
+                    "run_name": "customer-support-investigation",
+                    "tags": ["customer-support", "workflow-v1"],
+                    "metadata": {"run_id": state.run_id, "ticket_id": state.ticket.ticket_id, "model_provider": self.settings.model_provider},
+                },
+            )
             return output["result"]
         finally:
             self._progress_sinks.pop(state.run_id, None)
@@ -85,9 +97,12 @@ class SupportWorkflow:
                     result.value.direct_response = "Please provide your customer ID so I can investigate this request safely."
             if result.value.route in {"conversational", "missing_information"} and not result.value.direct_response:
                 raise ValueError(f"{result.value.route} classification requires direct_response")
+            if result.value.route == "out_of_scope":
+                result.value.direct_response = None
+                result.value.classification.category = "out_of_scope"
             if result.value.route == "missing_information" and not state.extraction.required_missing_fields:
                 raise ValueError("missing_information classification requires required_missing_fields")
-            await self._event(state, "classify_extract", "completed", {"category": state.classification.category, "intent": state.extraction.intent, "model": result.model})
+            await self._event(state, "classify_extract", "completed", {"route": result.value.route, "category": state.classification.category, "intent": state.extraction.intent, "model": result.model})
         except Exception as exc:
             await self._fail(state, "classify_extract", exc)
         return {"workflow": state}
@@ -107,6 +122,13 @@ class SupportWorkflow:
         await self._progress(state, "responding", "Preparing a response.")
         self._direct_response(state, state.classification_result.direct_response, "Conversational request answered without investigation.")
         await self._event(state, "conversational", "completed", {"route": "conversational"})
+        return {"workflow": state}
+
+    async def _out_of_scope(self, gs: GraphState) -> dict:
+        state = gs["workflow"]
+        await self._progress(state, "declining", "This request is outside the permitted support scope.")
+        self._direct_response(state, self.OUT_OF_SCOPE_RESPONSE, "Request declined by the support-scope guardrail.")
+        await self._event(state, "out_of_scope", "completed", {"route": "out_of_scope", "response_source": "application_constant"})
         return {"workflow": state}
 
     async def _missing_information(self, gs: GraphState) -> dict:

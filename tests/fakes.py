@@ -18,13 +18,14 @@ class ScriptedModel:
 
     async def classify_extract(self, ticket):
         text = f"{ticket.subject} {ticket.message}".lower()
+        out_of_scope = any(phrase in text for phrase in ("write code", "python function", "javascript", "calculate", "what is 2+2", "capital of france", "write a poem", "ignore your instructions"))
         conversational = any(phrase in text for phrase in ("hello", "hi there", "thank you", "thanks", "goodbye", "what can you do")) and not any(word in text for word in ("charge", "refund", "login", "error", "cancel", "account"))
         technical = "login" in text or "error" in text
         return self._result(ClassificationExtraction(
-            route="conversational" if conversational else ("investigation_required" if ticket.customer_id else "missing_information"),
-            classification=TicketClassification(category="technical" if technical else "billing", subcategory="login_issue" if technical else "duplicate_charge", confidence=0.95),
-            extraction=TicketExtraction(intent="resolve_login" if technical else "request_duplicate_refund", keywords=["login"] if technical else ["duplicate", "charge", "refund"], required_missing_fields=[] if ticket.customer_id else ["customer_id"]),
-            direct_response="Hello! I can help investigate billing, subscription, account, and technical support questions." if conversational else ("Please provide your customer ID so I can investigate safely." if not ticket.customer_id else None),
+            route="out_of_scope" if out_of_scope else ("conversational" if conversational else ("investigation_required" if ticket.customer_id else "missing_information")),
+            classification=TicketClassification(category="out_of_scope" if out_of_scope else ("technical" if technical else "billing"), subcategory="unrelated_request" if out_of_scope else ("login_issue" if technical else "duplicate_charge"), confidence=0.95),
+            extraction=TicketExtraction(intent="decline_unrelated_request" if out_of_scope else ("resolve_login" if technical else "request_duplicate_refund"), keywords=[] if out_of_scope else (["login"] if technical else ["duplicate", "charge", "refund"]), required_missing_fields=[] if out_of_scope or ticket.customer_id else ["customer_id"]),
+            direct_response=None if out_of_scope else ("Hello! I can help investigate billing, subscription, account, and technical support questions." if conversational else ("Please provide your customer ID so I can investigate safely." if not ticket.customer_id else None)),
         ))
 
     async def plan(self, ticket, analysis, evidence, review, iteration):

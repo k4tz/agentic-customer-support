@@ -20,6 +20,7 @@ flowchart TD
     API[FastAPI intake] --> G[LangGraph StateGraph]
     G --> CE[model: classify + extract + route]
     CE -->|conversational| CR[direct conversational response]
+    CE -->|out_of_scope| OS[fixed application refusal]
     CE -->|missing_information| MI[request required fields]
     CE -->|investigation_required| P[model: investigation plan]
     P --> R[bounded retrieval]
@@ -33,6 +34,7 @@ flowchart TD
     D --> RV[model: independent review]
     RV -->|targeted reinvestigation| P
     CR --> RP[deterministic risk policy]
+    OS --> RP
     MI --> RP
     RV -->|pass or escalate| RP
     RP -->|low| A[allowlisted ActionGateway\nreference: mock action]
@@ -57,16 +59,17 @@ flowchart TD
 3. LangGraph invokes `intake` and records model/output controls in the audit stream.
 4. `classify_extract` invokes the configured model and emits a validated route plus classification and extraction data.
 5. `conversational` returns the model's bounded greeting, thanks, farewell, or capability response without repository access.
-6. `missing_information` asks only for the identifiers or details required to investigate; it also performs no repository access.
-7. `investigation_required` continues to `plan`, which selects only allowlisted domain operations. The model never receives arbitrary SQL access.
-8. `retrieve` enforces tool-call and result-count ceilings. Knowledge reads use cached FAISS semantic search.
-9. Evidence is deduplicated, reranked, and truncated to both item and character ceilings.
-10. `draft` invokes the model for a customer response, internal rationale, cited claims, unresolved questions, and a proposed action.
-11. `review` independently checks support, citations, policy, contradictions, and request coverage. An `investigate` decision routes back to planning with the prior review and current evidence.
-12. Reinvestigation stops on pass, escalation, model/tool/iteration limits, repeated queries, or lack of new evidence.
-13. `risk` applies deterministic policy to the reviewed model proposal. The model cannot lower this risk floor.
-14. `act` invokes an allowlisted action through `ActionGateway`. The reference gateway records mock actions only; high-risk and unsupported cases become reference mock escalations.
-15. `finalize` bounds response size, persists the typed result, and leaves ordered events available through the audit API.
+6. `out_of_scope` rejects coding, mathematics, general-knowledge, creative, role-play, and instruction-override requests with a fixed application response. The classifier selects the route, but it cannot author the response; no repository, planning, drafting, or review call occurs.
+7. `missing_information` asks only for the identifiers or details required to investigate; it also performs no repository access.
+8. `investigation_required` continues to `plan`, which selects only allowlisted domain operations. The model never receives arbitrary SQL access.
+9. `retrieve` enforces tool-call and result-count ceilings. Knowledge reads use cached FAISS semantic search.
+10. Evidence is deduplicated, reranked, and truncated to both item and character ceilings.
+11. `draft` invokes the model for a customer response, internal rationale, cited claims, unresolved questions, and a proposed action.
+12. `review` independently checks support, citations, policy, contradictions, and request coverage. An `investigate` decision routes back to planning with the prior review and current evidence.
+13. Reinvestigation stops on pass, escalation, model/tool/iteration limits, repeated queries, or lack of new evidence.
+14. `risk` applies deterministic policy to the reviewed model proposal. The model cannot lower this risk floor.
+15. `act` invokes an allowlisted action through `ActionGateway`. The reference gateway records mock actions only; high-risk and unsupported cases become reference mock escalations.
+16. `finalize` bounds response size, persists the typed result, and leaves ordered events available through the audit API.
 
 ## 4. LangGraph design
 
@@ -77,6 +80,7 @@ The graph is built in `workflow/graph.py` with `StateGraph(GraphState)`. Its nod
 | `intake` | Audit immutable controls and identity presence | `classify_extract` |
 | `classify_extract` | Typed category, intent, keywords, missing fields | conditional edge |
 | `conversational` | Return a simple direct response with no retrieval | `risk` |
+| `out_of_scope` | Return the fixed application refusal with no retrieval or generative answer | `risk` |
 | `missing_information` | Ask for required identifiers/details with no retrieval | `risk` |
 | `plan` | Select allowlisted domain queries | `retrieve` |
 | `retrieve` | Budgeted tools, cache accounting, evidence bounding | `draft` |
@@ -139,7 +143,7 @@ customer-support workflow service (FastAPI + LangGraph)
 
 The service boundary is the existing HTTP API. The client calls `POST /tickets/investigate` once. HTTP content negotiation selects only the response representation: JSON is the default, while `Accept: text/event-stream` streams fixed progress events followed by the final typed result. Both modes execute the same `SupportWorkflow.run` path and create one run. `GET /runs/{run_id}` and `/events` expose the persisted outcome and trace. The caller owns external ticket status changes and decides how to present the returned answer or escalation.
 
-SSE improves customer feedback during model and retrieval latency; it is not background execution. The POST connection remains open until a final `result` or `error` event. Stable progress stages are `accepted`, `classifying`, `responding` or `needs_information`, `planning`, `retrieving`, `drafting`, `reviewing`, `assessing_risk`, `finalizing`, and `completed`, depending on the selected route. Browsers should consume this POST response with streaming `fetch`; the native `EventSource` API cannot send the required POST body. A future queued architecture would instead create a run and expose a separate GET event stream, but that is intentionally not the contract of this synchronous workflow.
+SSE improves customer feedback during model and retrieval latency; it is not background execution. The POST connection remains open until a final `result` or `error` event. Stable progress stages are `accepted`, `classifying`, `responding`, `declining`, `needs_information`, `planning`, `retrieving`, `drafting`, `reviewing`, `assessing_risk`, `finalizing`, and `completed`, depending on the selected route. Browsers should consume this POST response with streaming `fetch`; the native `EventSource` API cannot send the required POST body. A future queued architecture would instead create a run and expose a separate GET event stream, but that is intentionally not the contract of this synchronous workflow.
 
 ### Shape B: module inside a monolith
 
@@ -266,6 +270,12 @@ There are three deliberately separate persistence concepts, each exposed through
 
 `GET /runs/{run_id}` returns the final snapshot and budgets. `GET /runs/{run_id}/events` returns ordered events. Repository queries record sanitized tool names, result counts, and evidence references rather than raw secrets. Operational metrics can derive run outcome, escalation rate, unsupported-claim rate, latency, iterations, tool/model calls, cache hit ratio, token consumption, and estimated cost.
 
+### LangSmith traces
+
+LangGraph and LangChain provide automatic LangSmith tracing when `LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY` are configured. `LANGSMITH_PROJECT` selects the trace project. Each graph invocation is named `customer-support-investigation` and carries `customer-support`/`workflow-v1` tags plus `run_id`, `ticket_id`, and model-provider metadata; those values propagate to nested graph and model runs. The `/health` response reports whether tracing is configured without exposing the API key.
+
+LangSmith traces complement rather than replace `AuditRepository`: traces explain execution timing and nested model/graph behavior, while the application audit is the retained business record of evidence, risk, and action decisions. Tracing is off by default because inputs and outputs may contain customer data. An integrating application must configure LangSmith access, workspace, endpoint/region, retention, sampling, and anonymization according to its privacy policy before enabling it.
+
 ## 11. Running and verification
 
 ```powershell
@@ -281,7 +291,7 @@ python -m uv run --no-cache --no-sync uvicorn support_agent.api.app:app --reload
 
 Application execution requires a configured model endpoint. `.env.example` shows a generic local OpenAI-compatible configuration. A live llama.cpp run was also verified against `http://127.0.0.1:8080/v1` using its reported model ID. Tests inject `ScriptedModel` and do not require a server.
 
-The labeled corpus in `evals/cases.jsonl` currently contains 24 cases across conversational, missing-information, billing, subscription, technical, account-security, escalation, action, risk, evidence, and forbidden-claim behavior. Run selected or bounded live cases with `scripts/run_evals.py`; expand stable case IDs as business scenarios are added.
+The labeled corpus in `evals/cases.jsonl` currently contains 27 cases across conversational, out-of-scope, missing-information, billing, subscription, technical, account-security, escalation, action, risk, evidence, and forbidden-claim behavior. Run selected or bounded live cases with `scripts/run_evals.py`; expand stable case IDs as business scenarios are added.
 
 ## 12. Extension procedure
 
@@ -299,5 +309,5 @@ Current workflow and integration limitations:
 - Conversational, missing-information, and FAISS-backed duplicate-charge paths have been exercised against the local llama.cpp endpoint; broader live scenario evaluation remains useful.
 - FAISS uses deterministic reference embeddings; integrated applications can supply their selected embedding and search implementation.
 - The checked-in action gateway records mock outcomes; integrated applications map them to existing ticketing, email, escalation, refund, or CRM strategies.
-- The labeled evaluation set contains 24 starter cases and should grow with business coverage.
+- The labeled evaluation set contains 27 starter cases and should grow with business coverage.
 - Docker files are present but still require runtime verification on a Docker-capable host.

@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 
 def utc_now() -> datetime:
@@ -19,7 +19,7 @@ class TicketInput(BaseModel):
 
 
 class TicketClassification(BaseModel):
-    category: Literal["billing", "subscription", "technical", "account", "general", "conversational", "greeting"]
+    category: Literal["billing", "subscription", "technical", "account", "general", "conversational", "greeting", "out_of_scope"]
     subcategory: str
     urgency: Literal["low", "normal", "high"] = "normal"
     sentiment: Literal["neutral", "frustrated", "angry"] = "neutral"
@@ -34,7 +34,7 @@ class TicketExtraction(BaseModel):
 
 
 class ClassificationExtraction(BaseModel):
-    route: Literal["conversational", "investigation_required", "missing_information"]
+    route: Literal["conversational", "investigation_required", "missing_information", "out_of_scope"]
     classification: TicketClassification
     extraction: TicketExtraction
     direct_response: str | None = None
@@ -70,7 +70,7 @@ class Claim(BaseModel):
 
 
 class ProposedAction(BaseModel):
-    type: Literal["send_mock_response", "record_mock_refund", "add_mock_ticket_note", "create_mock_escalation"]
+    type: Literal["send_mock_response", "record_mock_refund", "add_mock_ticket_note", "create_mock_escalation"] = Field(validation_alias=AliasChoices("type", "action_type"))
     parameters: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -133,7 +133,7 @@ class ModelRiskSignals(BaseModel):
 class FinalResult(BaseModel):
     run_id: str
     ticket_id: str
-    route: Literal["conversational", "investigation_required", "missing_information"] | None = None
+    route: Literal["conversational", "investigation_required", "missing_information", "out_of_scope"] | None = None
     classification: TicketClassification | None = None
     status: Literal["acted", "escalated", "failed"]
     answer: str

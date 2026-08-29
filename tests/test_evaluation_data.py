@@ -11,7 +11,7 @@ def test_evaluation_dataset_is_substantial_and_well_formed():
     cases = [json.loads(line) for line in Path("evals/cases.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(cases) >= 20
     assert len({case["case_id"] for case in cases}) == len(cases)
-    assert {case["expected_route"] for case in cases} == {"conversational", "investigation_required", "missing_information"}
+    assert {case["expected_route"] for case in cases} == {"conversational", "investigation_required", "missing_information", "out_of_scope"}
     assert all("ticket" in case and "expected_action" in case and "expected_risk" in case for case in cases)
 
 
