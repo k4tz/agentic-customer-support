@@ -4,6 +4,7 @@ services:
     ports: ["8000:8000"]
     environment:
       CUSTOMER_DATA_DSN: /app/runtime/support.db
+      DEMO_CUSTOMER_ID: ${DEMO_CUSTOMER_ID:-cus_demo}
       KNOWLEDGE_PATH: /app/data/knowledge
       KNOWLEDGE_INDEX_PATH: /app/data/faiss_index
       LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}

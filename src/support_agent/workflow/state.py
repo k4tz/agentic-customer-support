@@ -26,5 +26,6 @@ class WorkflowState(BaseModel):
     query_fingerprints: set[str] = Field(default_factory=set)
     evidence_fingerprints: set[str] = Field(default_factory=set)
     new_evidence_count: int = 0
+    reference_resolution: Literal["pass", "escalate"] | None = None
     status: Literal["received", "investigating", "reviewing", "risk_check", "acted", "escalated", "failed"] = "received"
     errors: list[str] = Field(default_factory=list)

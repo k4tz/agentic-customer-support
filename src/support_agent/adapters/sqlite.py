@@ -53,6 +53,13 @@ class SQLiteStore:
             return []
         return [EvidenceItem(evidence_id=f"ev_customer_{row['id']}", source_type="structured", source_ref=f"customers/{row['id']}", title="Customer account", content=f"Customer {row['name']} has account status {row['status']}.", retrieval_score=1, metadata={"customer_id": row["id"]})]
 
+    async def get_customer_profile(self, customer_id: str) -> dict | None:
+        def query():
+            with self._connect() as db:
+                row = db.execute("SELECT id,name,email FROM customers WHERE id=?", (customer_id,)).fetchone()
+                return dict(row) if row else None
+        return await asyncio.to_thread(query)
+
     async def list_transaction_evidence(self, customer_id: str) -> list[EvidenceItem]:
         def query():
             with self._connect() as db:

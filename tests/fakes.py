@@ -51,4 +51,6 @@ class ScriptedModel:
         decision = self.reviews.pop(0) if self.reviews else "pass"
         if draft.proposed_action.type == "create_mock_escalation":
             decision = "escalate"
-        return self._result(ReviewResult(decision=decision, checks={"claims_supported": True, "citations_valid": True, "policy_compliant": True, "contradictions_resolved": True, "request_addressed": True}, next_investigation="Find more targeted policy evidence" if decision == "investigate" else None, confidence=.9))
+        passed = decision == "pass"
+        checks = {"claims_supported": passed, "citations_valid": passed, "policy_compliant": True, "contradictions_resolved": passed, "request_addressed": passed}
+        return self._result(ReviewResult(decision=decision, checks=checks, issues=[] if passed else ["More evidence or human review is required"], next_investigation="Find more targeted policy evidence" if decision == "investigate" else None, confidence=.9))

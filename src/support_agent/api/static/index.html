@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Customer support</title>
+  <link rel="stylesheet" href="/static/chat.css">
+  <script src="/static/chat.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Support home"><span class="brand-mark">S</span><span>Support</span></a>
+    <div id="customer-profile" class="customer-profile" aria-label="Signed-in customer">
+      <span id="customer-avatar" class="avatar" aria-hidden="true">··</span>
+      <span class="customer-copy"><strong id="customer-name">Loading account…</strong><small id="customer-email"></small></span>
+    </div>
+  </header>
+
+  <main>
+    <section class="chat" aria-label="Customer support chat">
+      <div class="chat-heading">
+        <div class="agent-identity">
+          <span class="agent-avatar" aria-hidden="true">S</span>
+          <span><h1>Customer support</h1><small><i id="status-dot"></i><span id="connection" role="status">Connecting…</span></small></span>
+        </div>
+        <button id="reset" class="new-chat" type="button" aria-label="Start a new conversation">New chat</button>
+      </div>
+
+      <div id="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
+      <div id="progress" role="status" aria-live="polite"></div>
+
+      <form id="composer">
+        <label class="sr-only" for="message">Message customer support</label>
+        <div class="composer-box">
+          <textarea id="message" rows="1" maxlength="9500" placeholder="Message customer support" required></textarea>
+          <button id="send" type="submit" disabled aria-label="Send message">↑</button>
+        </div>
+        <p>Press Enter to send · Shift + Enter for a new line</p>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

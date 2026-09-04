@@ -17,5 +17,6 @@ def test_evaluation_dataset_is_substantial_and_well_formed():
 
 def test_evaluation_scoring_checks_route_action_risk_and_evidence():
     case = {"case_id": "x", "expected_route": "conversational", "expected_action": "send_mock_response", "expected_risk": "low", "required_evidence": [], "forbidden_claims": ["refund issued"]}
-    result = FinalResult(run_id="r", ticket_id="t", route="conversational", classification=TicketClassification(category="general", subcategory="greeting", confidence=1), status="acted", answer="Hello", evidence=[], review=ReviewResult(decision="pass", checks={}, confidence=1), risk=RiskDecision(level="low", decision="execute", reasons=[], policy_rule_ids=[], allowed_action="send_mock_response"), action_result=ActionResult(action_id="a", action_type="send_mock_response", status="completed"), budget=BudgetUsage())
+    checks = {"claims_supported": True, "citations_valid": True, "policy_compliant": True, "contradictions_resolved": True, "request_addressed": True}
+    result = FinalResult(run_id="r", ticket_id="t", route="conversational", classification=TicketClassification(category="general", subcategory="greeting", confidence=1), status="acted", answer="Hello", evidence=[], review=ReviewResult(decision="pass", checks=checks, confidence=1), risk=RiskDecision(level="low", decision="execute", reasons=[], policy_rule_ids=[], allowed_action="send_mock_response"), action_result=ActionResult(action_id="a", action_type="send_mock_response", status="completed"), budget=BudgetUsage())
     assert score_case(case, result)["passed"] is True

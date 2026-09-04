@@ -12,7 +12,7 @@ async def main() -> None:
     settings.validate()
     result = await OpenAICompatibleModelGateway(settings).classify_extract(
         TicketInput(
-            customer_id="cus_dup",
+            customer_id="cus_demo",
             subject="Charged twice",
             message="I was charged twice for my subscription and want the duplicate refunded.",
         )

@@ -13,6 +13,7 @@ load_dotenv()
 class Settings:
     customer_data_backend: str = "sqlite"
     customer_data_dsn: Path = Path("data/support.db")
+    demo_customer_id: str = "cus_demo"
     knowledge_backend: str = "faiss"
     knowledge_path: Path = Path("data/knowledge")
     knowledge_index_path: Path = Path("data/faiss_index")
@@ -51,6 +52,7 @@ class Settings:
         return cls(
             customer_data_backend=os.getenv("CUSTOMER_DATA_BACKEND", "sqlite"),
             customer_data_dsn=Path(os.getenv("CUSTOMER_DATA_DSN", "data/support.db")),
+            demo_customer_id=os.getenv("DEMO_CUSTOMER_ID", "cus_demo"),
             knowledge_backend=os.getenv("KNOWLEDGE_BACKEND", "faiss"),
             knowledge_path=Path(os.getenv("KNOWLEDGE_PATH", "data/knowledge")),
             knowledge_index_path=Path(os.getenv("KNOWLEDGE_INDEX_PATH", "data/faiss_index")),

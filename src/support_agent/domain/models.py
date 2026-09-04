@@ -1,14 +1,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=10_000)
 
 
 class TicketInput(BaseModel):
@@ -16,6 +22,7 @@ class TicketInput(BaseModel):
     customer_id: str | None = None
     subject: str = Field(min_length=1, max_length=200)
     message: str = Field(min_length=1, max_length=10_000)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=12)
 
 
 class TicketClassification(BaseModel):
@@ -38,6 +45,12 @@ class ClassificationExtraction(BaseModel):
     classification: TicketClassification
     extraction: TicketExtraction
     direct_response: str | None = None
+
+    @model_validator(mode="after")
+    def consistent_scope(self):
+        if (self.route == "out_of_scope") != (self.classification.category == "out_of_scope"):
+            raise ValueError("route and category must agree on out_of_scope; support requests must use a support category")
+        return self
 
 
 class InvestigationStep(BaseModel):
@@ -82,13 +95,44 @@ class ResolutionDraft(BaseModel):
     unresolved_questions: list[str] = Field(default_factory=list)
     confidence: float = Field(ge=0, le=1)
 
+    @model_validator(mode="after")
+    def support_agent_voice(self):
+        response = self.customer_response.strip().lower()
+        customer_voice = (
+            r"\b(?:i['’]?m|i am)\s+(?:having|experiencing)\b",
+            r"\bmy\s+(?:login|password|account|subscription|payment|refund|charge)\b",
+            r"\b(?:i want|i need|i['’]?d like|i would like)\s+to\s+(?:reset|clear|cancel|change|refund|resolve|fix)\b",
+        )
+        if any(re.search(pattern, response) for pattern in customer_voice):
+            raise ValueError("customer_response speaks as the customer; reply to the customer in support-agent voice")
+        return self
+
+
+class ReviewChecks(BaseModel):
+    claims_supported: bool
+    citations_valid: bool
+    policy_compliant: bool
+    contradictions_resolved: bool
+    request_addressed: bool
+
 
 class ReviewResult(BaseModel):
     decision: Literal["pass", "investigate", "escalate"]
-    checks: dict[str, bool]
+    checks: ReviewChecks
     issues: list[str] = Field(default_factory=list)
     next_investigation: str | None = None
     confidence: float = Field(ge=0, le=1)
+
+    @model_validator(mode="after")
+    def consistent_decision(self):
+        checks = self.checks.model_dump()
+        if self.decision == "pass" and (not all(checks.values()) or self.issues or self.next_investigation):
+            raise ValueError("pass requires all checks true, no issues, and no next investigation")
+        if self.decision == "investigate" and (not self.next_investigation or (all(checks.values()) and not self.issues)):
+            raise ValueError("investigate requires a concrete issue and next investigation")
+        if self.decision == "escalate" and all(checks.values()) and not self.issues:
+            raise ValueError("escalate requires a concrete failed check or issue")
+        return self
 
 
 class RiskDecision(BaseModel):
